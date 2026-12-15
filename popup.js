@@ -21,7 +21,7 @@ function render(state) {
     empty.textContent = !state
       ? 'Open a Notion page to see its count.'
       : state.blocked
-        ? "Chrome won't let the counter run on this Notion tab. In chrome://extensions → Notion Word Counter → Details, set Site access to \"On all sites\" or add notion.so."
+        ? "Chrome won't let the counter run on this Notion tab. In chrome://extensions → Word Counter for Notion → Details, set Site access to \"On all sites\" or add notion.so."
         : 'Open a Notion page to see its count.';
     return;
   }

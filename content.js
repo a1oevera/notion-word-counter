@@ -33,35 +33,44 @@
   const SPEAK_WPM = 140; // comfortable presentation pace
   const WORDS_PER_PAGE = 500; // single-spaced, 12 pt, 1" margins
 
-  const ABBREV = /(?:^|[\s(])(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|e\.g|i\.e|approx|Fig)\.\s*$/i;
+  // Only within a line: a paragraph ending in "Dr." still ends its sentence.
+  const ABBREV = /(?:^|[\s(])(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|e\.g|i\.e|approx|Fig)\.[^\S\n]*$/i;
   const sentenceSeg =
     typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'sentence' }) : null;
 
-  function stats(text) {
+  function countSentences(text) {
+    if (!sentenceSeg) return (text.match(/[.!?…]+(?=\s|$)/g) || []).length;
+    // The segmenter splits after "Dr." / "Mr." etc.; don't start a new sentence there.
+    let n = 0;
+    let prev = '';
+    for (const { segment } of sentenceSeg.segment(text)) {
+      if (WORDISH.test(segment) && !ABBREV.test(prev)) n++;
+      prev = segment;
+    }
+    return n;
+  }
+
+  // `headings` is the text of the headings inside `text`. A heading counts as a
+  // paragraph but not as a sentence. Each heading is its own line, and the segmenter
+  // always breaks at a line end, so its sentences can be subtracted on their own.
+  function stats(text, headings = []) {
     let words = 0;
     for (const tok of text.split(SPLIT)) if (WORDISH.test(tok)) words++;
 
     let paragraphs = 0;
     for (const line of text.split('\n')) if (WORDISH.test(line)) paragraphs++;
 
-    let sentences = 0;
-    if (sentenceSeg) {
-      // The segmenter splits after "Dr." / "Mr." etc.; don't start a new sentence there.
-      let prev = '';
-      for (const { segment } of sentenceSeg.segment(text)) {
-        if (WORDISH.test(segment) && !ABBREV.test(prev)) sentences++;
-        prev = segment;
-      }
-    } else {
-      sentences = (text.match(/[.!?…]+(?=\s|$)/g) || []).length;
-    }
+    let sentences = countSentences(text);
+    for (const h of headings) sentences -= countSentences(h);
 
+    // innerText puts a tab between table cells, and Notion leaves a zero-width space
+    // at the end of code blocks. Neither is something you typed.
     return {
       words,
-      chars: Array.from(text.replace(/\n/g, '')).length,
-      charsNoSpaces: Array.from(text.replace(/\s/g, '')).length,
+      chars: Array.from(text.replace(/[\n\t\u200B\uFEFF]/g, '')).length,
+      charsNoSpaces: Array.from(text.replace(/[\s\u200B\uFEFF]/g, '')).length,
       paragraphs,
-      sentences,
+      sentences: Math.max(0, sentences),
     };
   }
 
@@ -152,18 +161,346 @@
 
   // Block selection (drag across blocks / Esc / Shift+arrows): Notion draws a blue
   // "halo" inside each selected block instead of making a real text selection.
-  function blockSelectionText(root) {
+  function selectedBlocks(root) {
     const blocks = new Set();
     for (const halo of root.querySelectorAll('.notion-selectable-halo')) {
       const block = halo.closest('[data-block-id]');
       if (block) blocks.add(block);
     }
-    if (!blocks.size) return '';
 
     // Drop blocks nested inside another selected block so text isn't counted twice.
     const all = [...blocks];
-    const top = all.filter((b) => !all.some((o) => o !== b && o.contains(b)));
-    return top.map((b) => b.innerText).join('\n');
+    return all.filter((b) => !all.some((o) => o !== b && o.contains(b)));
+  }
+
+  // `range` cut down to the part inside `el`, or null if they don't overlap.
+  function clampRange(range, el) {
+    if (!range.intersectsNode(el)) return null;
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    if (range.compareBoundaryPoints(Range.START_TO_START, r) > 0) r.setStart(range.startContainer, range.startOffset);
+    if (range.compareBoundaryPoints(Range.END_TO_END, r) < 0) r.setEnd(range.endContainer, range.endOffset);
+    return r;
+  }
+
+  // The text of `node` that's inside `r`, laid out like innerText, with each block on
+  // its own line. (Range.toString() would run the last word of one block into the
+  // first word of the next.)
+  function rangeText(node, r) {
+    if (!r.intersectsNode(node)) return '';
+    if (node.nodeType === Node.TEXT_NODE) {
+      const start = node === r.startContainer ? r.startOffset : 0;
+      const end = node === r.endContainer ? r.endOffset : node.length;
+      return node.data.slice(start, end);
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    if (node.tagName === 'BR') return '\n';
+    const display = getComputedStyle(node).display;
+    if (display === 'none') return '';
+    const all = document.createRange();
+    all.selectNodeContents(node);
+    const whole =
+      display !== 'contents' &&
+      r.compareBoundaryPoints(Range.START_TO_START, all) <= 0 &&
+      r.compareBoundaryPoints(Range.END_TO_END, all) >= 0;
+    const text = whole ? node.innerText : [...node.childNodes].map((c) => rangeText(c, r)).join('');
+    return display.startsWith('inline') || display === 'contents' ? text : `\n${text}\n`;
+  }
+
+  // The highlighted part of one page's content, with the range it covers. The page
+  // title sits outside .notion-page-content, so a highlight that reaches into the
+  // title only counts its body part, and one in the title alone counts as nothing.
+  function selectionIn(root, s) {
+    const range = s.getRangeAt(0);
+    if (root.contains(range.commonAncestorContainer)) return { text: s.toString(), range };
+    const r = clampRange(range, root);
+    return r ? { text: rangeText(root, r), range: r } : null;
+  }
+
+  // Headings in `el` (only the part inside `range`, if given), to leave out of the sentence count.
+  const HEADINGS = 'h1, h2, h3, h4, h5, h6';
+  function headingTexts(el, range) {
+    const out = [];
+    for (const h of el.querySelectorAll(HEADINGS)) {
+      if (!h.getClientRects().length) continue; // not rendered, so not in innerText either
+      if (!range) out.push(h.innerText);
+      else {
+        const r = clampRange(range, h);
+        if (r) out.push(r.toString());
+      }
+    }
+    return out;
+  }
+
+  // ---------- the whole page, from Notion ----------
+  //
+  // Notion only keeps the blocks near the screen on the page (on a long page, 15 to 45 of
+  // them), so most of a long page's text isn't there to read. The rest comes from Notion
+  // itself: the same requests Notion's own app makes, sent to the Notion site you're on
+  // with your login. Nothing goes anywhere else. Blocks on screen are still read from the
+  // page, so the count keeps up while you type. If Notion's answer can't be used, the
+  // counter falls back to what's on screen.
+
+  // Not counted at all: databases (their rows and buttons aren't your writing), math, and
+  // the table of contents (it repeats the headings).
+  const SKIP_TYPES = new Set(['collection_view', 'collection_view_page', 'equation', 'table_of_contents', 'breadcrumb']);
+  const SKIP_SELECTOR = [...SKIP_TYPES].map((t) => `.notion-${t}-block`).join(', ');
+  // Counted by their own text only: what's inside them lives somewhere else.
+  const LEAF_TYPES = new Set(['page', 'alias', 'transclusion_reference']);
+  // Only the caption is writing; the rest is a link preview or a file.
+  const CAPTION_TYPES = new Set(['image', 'video', 'audio', 'file', 'pdf', 'embed', 'bookmark']);
+  const HEADING_TYPES = new Set(['header', 'sub_header', 'sub_sub_header']);
+
+  const blockType = (el) => (el.className.match(/\bnotion-([a-z_]+)-block\b/) || [])[1] || '';
+
+  // The page a .notion-page-content belongs to: the id on its title block.
+  function pageIdFor(root) {
+    for (let el = root.parentElement; el; el = el.parentElement) {
+      for (const b of el.querySelectorAll('.notion-page-block[data-block-id]')) {
+        if (!root.contains(b) && b.querySelector('h1')) return b.dataset.blockId;
+      }
+      if (el.matches('.notion-frame, .notion-peek-renderer')) break;
+    }
+    return null;
+  }
+
+  function api(path, body) {
+    const headers = { 'content-type': 'application/json' };
+    // With more than one Notion account signed in, say which one is in use, as Notion does.
+    const user = document.cookie.match(/(?:^|;\s*)notion_user_id=([^;]*)/);
+    if (user) headers['x-notion-active-user-header'] = decodeURIComponent(user[1]);
+    return fetch(`${location.origin}/api/v3/${path}`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(body),
+    }).then((r) => {
+      if (!r.ok) throw new Error(`${path}: ${r.status}`);
+      return r.json();
+    });
+  }
+
+  function addRecords(blocks, recordMap) {
+    for (const rec of Object.values(recordMap?.block || {})) {
+      const b = rec?.value?.value ?? rec?.value; // newer answers wrap each record once more
+      if (b?.id) blocks.set(b.id, b);
+    }
+  }
+
+  // Calls `visit(block)` for every block under the page that counts.
+  function walkTree(blocks, pageId, visit) {
+    const go = (id) => {
+      const b = blocks.get(id);
+      if (!b || b.alive === false || SKIP_TYPES.has(b.type)) return;
+      if (id !== pageId) visit(b);
+      if (id === pageId || !LEAF_TYPES.has(b.type)) for (const c of b.content || []) go(c);
+    };
+    go(pageId);
+  }
+
+  // pageId -> { blocks, startedAt, doneAt, failedAt, busy, stale, shownKey }
+  const trees = new Map();
+
+  async function loadTree(pageId, t) {
+    t.busy = true;
+    const startedAt = Date.now();
+    try {
+      const blocks = new Map();
+      let cursor = { stack: [] };
+      for (let chunk = 0; chunk < 200; chunk++) {
+        const j = await api('loadPageChunk', { pageId, limit: 100, cursor, chunkNumber: chunk, verticalColumns: false });
+        addRecords(blocks, j.recordMap);
+        cursor = j.cursor;
+        if (!cursor?.stack?.length) break;
+      }
+      const page = blocks.get(pageId);
+      if (!page) throw new Error('page missing from answer');
+
+      // Notion leaves out what's inside closed toggles. Ask for those blocks by id.
+      const asked = new Set();
+      for (let round = 0; round < 30 && blocks.size < 50000; round++) {
+        const missing = [];
+        const note = (b) => {
+          for (const c of b.content || []) if (!blocks.has(c) && !asked.has(c)) missing.push(c);
+        };
+        note(page);
+        walkTree(blocks, pageId, (b) => LEAF_TYPES.has(b.type) || note(b));
+        if (!missing.length) break;
+        for (let i = 0; i < missing.length; i += 100) {
+          const ids = missing.slice(i, i + 100);
+          for (const id of ids) asked.add(id);
+          const pointer = (id) => (page.space_id ? { table: 'block', id, spaceId: page.space_id } : { table: 'block', id });
+          const j = await api('syncRecordValuesMain', { requests: ids.map((id) => ({ pointer: pointer(id), version: -1 })) });
+          addRecords(blocks, j.recordMap);
+        }
+      }
+      // If a reload finds nothing new, wait longer before the next one (up to a minute),
+      // so something that only looks like an edit can't cause a request every few seconds.
+      const ids = [...blocks.keys()].sort().join();
+      t.staleWait = t.ids === ids ? Math.min((t.staleWait || 3000) * 2, 60000) : 3000;
+      Object.assign(t, { blocks, ids, startedAt, doneAt: Date.now(), stale: false });
+    } catch (_) {
+      t.failedAt = Date.now();
+    } finally {
+      t.busy = false;
+      schedule();
+    }
+  }
+
+  let lastEdit = 0; // last change to any page's content
+  let lastScroll = 0;
+
+  // The loaded page, or null while it isn't. Reloads it when blocks were added or deleted
+  // (once you've paused), and once a minute for other people's changes.
+  function treeFor(pageId) {
+    let t = trees.get(pageId);
+    if (!t) trees.set(pageId, (t = { blocks: null, startedAt: 0, doneAt: 0, failedAt: 0, busy: false, stale: false }));
+    if (trees.size > 10) trees.delete(trees.keys().next().value); // oldest page first
+    const now = Date.now();
+    const due = !t.blocks
+      ? now - t.failedAt > 30000
+      : (t.stale && now - lastEdit > 1500 && now - t.doneAt > t.staleWait) || now - t.doneAt > 60000;
+    if (due && !t.busy) loadTree(pageId, t);
+    return t.blocks ? t : null;
+  }
+
+  // What each block on screen says, by id. Kept after a block scrolls away, so text you
+  // just wrote still counts before Notion's copy catches up.
+  const seen = new Map(); // id -> { text, heading, at }
+
+  function shownBlocks(root) {
+    const now = Date.now();
+    if (seen.size > 50000) seen.clear();
+    const shown = new Map(); // id -> { type, text, hasText }
+    for (const el of root.querySelectorAll('[data-block-id]')) {
+      const id = el.dataset.blockId;
+      if (shown.has(id) || el.closest(SKIP_SELECTOR)) continue;
+      shown.set(id, { type: blockType(el), rows: new Map(), hasText: false });
+    }
+    // Text lives in "leaves". A table's leaves are its cells: a tab between cells, a line per row.
+    for (const leaf of root.querySelectorAll('[data-content-editable-leaf]')) {
+      const owner = leaf.closest('[data-block-id]');
+      const s = owner && shown.get(owner.dataset.blockId);
+      if (!s || leaf.closest(SKIP_SELECTOR)) continue;
+      const row = leaf.closest('tr') || leaf;
+      if (!s.rows.has(row)) s.rows.set(row, []);
+      s.rows.get(row).push(leaf.innerText);
+      s.hasText = true;
+    }
+    for (const [id, s] of shown) {
+      s.text = [...s.rows.values()].map((cells) => cells.join('\t')).join('\n');
+      s.heading = HEADING_TYPES.has(s.type);
+      delete s.rows;
+      if (s.hasText) seen.set(id, { text: s.text, heading: s.heading, at: now });
+    }
+    return shown;
+  }
+
+  function richText(rt) {
+    if (!Array.isArray(rt)) return '';
+    // "‣" and "⁍" stand in for mentions and inline math, which aren't in the record as text.
+    return rt.map((seg) => (seg[0] === '‣' || seg[0] === '⁍' ? '' : seg[0])).join('');
+  }
+
+  function recordText(b, blocks) {
+    if (b.type === 'table_row') {
+      const order = blocks.get(b.parent_id)?.format?.table_block_column_order || Object.keys(b.properties || {});
+      return order.map((col) => richText(b.properties?.[col])).join('\t');
+    }
+    return richText(CAPTION_TYPES.has(b.type) ? b.properties?.caption : b.properties?.title);
+  }
+
+  // One { text, heading } per block, starting at `ids`: from the screen where the block is
+  // shown, otherwise from Notion's copy. With `self`, the starting blocks count too, not
+  // just what's inside them. `scope` is the element the starting blocks are drawn in.
+  function gather(ids, self, t, shown, scope) {
+    const out = [];
+    const visited = new Set();
+    const take = (id) => {
+      visited.add(id);
+      const b = t.blocks.get(id);
+      const s = shown.get(id);
+      const type = s?.type || b?.type;
+      let fromScreen = false;
+      let text = '';
+      let heading = HEADING_TYPES.has(type);
+      const kept = seen.get(id);
+      if (s?.hasText) {
+        ({ text, heading } = s);
+        fromScreen = true;
+      } else if (kept && kept.at > t.startedAt - 3000) {
+        ({ text, heading } = kept);
+        fromScreen = true;
+      } else if (b) {
+        text = recordText(b, t.blocks);
+      }
+      out.push({ text, heading });
+      return { b, type, fromScreen };
+    };
+    const go = (id, counts) => {
+      const b = t.blocks.get(id);
+      if ((b && (b.alive === false || SKIP_TYPES.has(b.type))) || (!b && !shown.has(id))) return;
+      let leaf = false;
+      if (counts) {
+        const r = take(id);
+        // A table shown on screen was read with its rows; Notion's copy keeps rows as children.
+        leaf = LEAF_TYPES.has(r.type) || (r.type === 'table' && r.fromScreen);
+      }
+      if (leaf || !b) return;
+      const kids = b.content || [];
+      for (let i = 0; i < kids.length; i++) {
+        const kid = t.blocks.get(kids[i]);
+        if (kid && SKIP_TYPES.has(kid.type)) continue; // never in `shown`, so not "missing"
+        // Missing between two blocks that are on screen: deleted since Notion's copy was made.
+        if (!shown.has(kids[i]) && shown.has(kids[i - 1]) && shown.has(kids[i + 1])) {
+          t.stale = true;
+          continue;
+        }
+        go(kids[i], true);
+      }
+    };
+    for (const id of ids) go(id, self);
+    // Blocks on screen that Notion's copy doesn't have yet (just added, or synced from elsewhere).
+    const extra = [...(self ? [scope] : []), ...scope.querySelectorAll('[data-block-id]')];
+    for (const el of extra) {
+      const id = el.dataset.blockId;
+      if (visited.has(id) || !shown.has(id)) continue;
+      visited.add(id);
+      if (!t.blocks.has(id)) t.stale = true;
+      out.push({ text: shown.get(id).text, heading: shown.get(id).heading });
+    }
+    return out;
+  }
+
+  // Stats add up block by block (each block is its own line), so each block's are kept
+  // and only the one you're typing in is counted again.
+  const memo = new Map();
+  function sumStats(entries) {
+    const sum = { words: 0, chars: 0, charsNoSpaces: 0, paragraphs: 0, sentences: 0 };
+    for (const { text, heading } of entries) {
+      const key = (heading ? 'h' : 'p') + text;
+      let s = memo.get(key);
+      if (!s) {
+        if (memo.size > 20000) memo.clear();
+        s = stats(text, heading ? [text] : []);
+        memo.set(key, s);
+      }
+      for (const k in sum) sum[k] += s[k];
+    }
+    return sum;
+  }
+
+  // The whole page from Notion's copy plus the screen, or null to count the screen alone.
+  function fullPage(root) {
+    const pageId = pageIdFor(root);
+    const t = pageId && treeFor(pageId);
+    if (!t || !t.blocks.has(pageId)) return null;
+    const shown = shownBlocks(root);
+    // Blocks appearing or disappearing without a scroll means some were added or deleted.
+    const shownKey = [...shown.keys()].join();
+    if (t.shownKey && shownKey !== t.shownKey && Date.now() - lastScroll > 1000) t.stale = true;
+    t.shownKey = shownKey;
+    return { t, shown, entries: gather([pageId], false, t, shown, root) };
   }
 
   function isDarkBackground() {
@@ -179,7 +516,7 @@
     return window.matchMedia('(prefers-color-scheme: dark)').matches;
   }
 
-  let lastTotalText = null;
+  let lastTotalKey = null;
   let lastTotalStats = null;
 
   // Everything the widget and the toolbar popup display.
@@ -187,23 +524,27 @@
     const dark = isDarkBackground();
     const roots = visibleRoots();
 
-    // Find the highlight first: whichever page it's in is the page we total.
+    // Find the highlight first: whichever page it's in is the page we total. A highlight
+    // outside every page's content (sidebar, comments, the title alone) isn't counted.
     let picked = '';
+    let pickedHeadings = [];
+    let pickedBlocks = null;
     let hint = null;
     const s = window.getSelection();
-    if (s && !s.isCollapsed) {
-      const t = s.toString();
-      if (t.trim()) {
-        picked = t;
-        hint = rootFor(s.anchorNode, roots);
+    if (s && !s.isCollapsed && s.rangeCount) {
+      hint = rootFor(s.anchorNode, roots);
+      const sel = hint && selectionIn(hint, s);
+      if (sel && sel.text.trim()) {
+        picked = sel.text;
+        pickedHeadings = headingTexts(hint, sel.range);
       }
     }
     if (!picked) {
       const ordered = activeRoot && roots.includes(activeRoot) ? [activeRoot, ...roots.filter((r) => r !== activeRoot)] : roots;
       for (const r of ordered) {
-        const t = blockSelectionText(r);
-        if (t) {
-          picked = t;
+        const blocks = selectedBlocks(r);
+        if (blocks.length) {
+          pickedBlocks = blocks;
           hint = r;
           break;
         }
@@ -213,13 +554,31 @@
     const root = currentRoot(roots, hint);
     if (!root) return { hasPage: false, selecting: false, dark, rows: [], main: '— words', sub: 'no page open' };
 
-    const text = root.innerText;
-    if (text !== lastTotalText) {
-      lastTotalText = text;
-      lastTotalStats = stats(text);
+    const page = fullPage(root);
+    let total;
+    if (page) {
+      total = sumStats(page.entries);
+    } else {
+      const text = root.innerText;
+      const headings = headingTexts(root);
+      // Turning a paragraph into a heading leaves the text the same, so the headings are part of the key.
+      const key = `${text}\u0000${headings.join('\u0000')}`;
+      if (key !== lastTotalKey) {
+        lastTotalKey = key;
+        lastTotalStats = stats(text, headings);
+      }
+      total = lastTotalStats;
     }
-    const total = lastTotalStats;
-    const sel = picked ? stats(picked) : null;
+
+    let sel = picked ? stats(picked, pickedHeadings) : null;
+    if (pickedBlocks) {
+      // Selected blocks include what's inside them, closed toggles too, when the page is loaded.
+      sel =
+        page && root === hint
+          ? sumStats(pickedBlocks.flatMap((b) => gather([b.dataset.blockId], true, page.t, page.shown, b)))
+          : stats(pickedBlocks.map((b) => b.innerText).join('\n'), pickedBlocks.flatMap((b) => headingTexts(b)));
+      if (!sel.words && !sel.chars) sel = null;
+    }
 
     const rows = ROWS.map(([label, f]) => ({ label, value: sel ? `${f(sel)} of ${f(total)}` : f(total) }));
     const main = sel
@@ -451,8 +810,13 @@
   });
 
   // The widget lives in a shadow root, so its own text changes don't retrigger this observer.
-  observer = new MutationObserver(schedule);
+  observer = new MutationObserver((muts) => {
+    const inPage = (n) => (n.nodeType === 1 ? n : n.parentElement)?.closest('.notion-page-content');
+    if (muts.some((m) => inPage(m.target))) lastEdit = Date.now();
+    schedule();
+  });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  document.addEventListener('scroll', () => (lastScroll = Date.now()), { capture: true, passive: true });
   document.addEventListener('pointerdown', noteInteraction, true);
   document.addEventListener('focusin', noteInteraction, true);
   document.addEventListener('selectionchange', schedule);
