@@ -17,7 +17,16 @@ Click the floating box (or the toolbar icon) for the full breakdown. Every stat 
 
 It counts the page you're working in, including side peek, center peek, Notion split view and Chrome split view. It follows Notion's light or dark theme, and you can drag the box anywhere.
 
-It counts the whole page, even a long one. Notion only keeps the part of a long page that's near the screen, so the counter gets the rest from Notion itself (see Privacy). Text inside closed toggles counts too. Inline databases, equations and tables of contents don't. A table counts each row as one paragraph.
+It counts the whole page, even a long one. Notion only keeps the part of a long page that's near the screen, so the counter gets the rest from Notion itself (see Privacy). Selections that run off screen count in full too.
+
+What counts:
+
+- Text inside closed toggles and hidden tabs.
+- Mentions, as they read on the page, such as "@Today" or a page's title. A link to a subpage counts as its title.
+- A synced block, in each place it appears.
+- A table counts each row as one paragraph. A line break made with Shift+Enter stays in the same paragraph.
+
+The page title, database properties, comments, inline databases, equations (block and inline) and tables of contents don't count.
 
 ## Install
 
