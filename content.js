@@ -461,7 +461,7 @@
     };
     for (const id of ids) go(id, self);
     // Blocks on screen that Notion's copy doesn't have yet (just added, or synced from elsewhere).
-    const extra = [...(self ? [scope] : []), ...scope.querySelectorAll('[data-block-id]')];
+    const extra = scope ? [...(self ? [scope] : []), ...scope.querySelectorAll('[data-block-id]')] : [];
     for (const el of extra) {
       const id = el.dataset.blockId;
       if (visited.has(id) || !shown.has(id)) continue;
@@ -500,7 +500,7 @@
     const shownKey = [...shown.keys()].join();
     if (t.shownKey && shownKey !== t.shownKey && Date.now() - lastScroll > 1000) t.stale = true;
     t.shownKey = shownKey;
-    return { t, shown, entries: gather([pageId], false, t, shown, root) };
+    return { pageId, t, shown, entries: gather([pageId], false, t, shown, root) };
   }
 
   function isDarkBackground() {
@@ -514,6 +514,109 @@
       return 0.299 * r + 0.587 * g + 0.114 * b < 128;
     }
     return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+
+  // ---------- block selections that run off screen ----------
+  //
+  // Notion only draws the blocks near the screen, and only a drawn block shows that it's
+  // selected. So while a selection lasts, the counter remembers which of the page's blocks
+  // were selected when Notion last drew them:
+  // - Cmd+A (Ctrl+A) that selects every drawn block has selected the whole page.
+  // - Otherwise a block selection is one unbroken run (a drag, or Shift-click / Shift+arrows
+  //   to extend it), so a block that isn't drawn counts when it sits between selected ones.
+  // Nothing on the page shows a selection Notion isn't drawing, so the counter only shows
+  // one while at least one selected block is on the page.
+
+  // known: top-level block id -> true (selected), false (not), or [ids of selected blocks inside it]
+  const picks = { pageId: null, known: new Map(), selectAll: false };
+
+  function forgetPicks(keepSelected) {
+    if (!keepSelected) picks.known.clear();
+    else for (const [id, v] of picks.known) if (v === false) picks.known.delete(id);
+  }
+
+  // Runs before Notion sees the click or key, so a new selection starts from nothing.
+  function selectionEvent(e) {
+    if (e.target === host) return; // the counter itself doesn't change the selection
+    if (e.type === 'pointerdown') {
+      if (e.button !== 0) return;
+      const el = e.target;
+      if (el instanceof Element && el.clientWidth && (e.offsetX > el.clientWidth || e.offsetY > el.clientHeight)) return; // a scrollbar
+      picks.selectAll = false;
+      forgetPicks(e.shiftKey); // Shift-click extends the run: what's between is selected now
+      return;
+    }
+    if (['Shift', 'Meta', 'Control', 'Alt', 'CapsLock', 'PageUp', 'PageDown'].includes(e.key)) return;
+    const key = (e.key || '').toLowerCase();
+    const mod = e.metaKey || e.ctrlKey;
+    picks.selectAll = mod && key === 'a';
+    if (picks.selectAll || (mod && key === 'c')) return;
+    forgetPicks(e.shiftKey); // Shift+arrows extend the run; anything else replaces the selection
+  }
+
+  // The selected blocks as { text, heading } entries, or null when no blocks are selected.
+  // `pickedEls` are the selected blocks Notion has drawn.
+  function blockSelection(root, page, pickedEls) {
+    const { pageId, t, shown } = page;
+    const top = t.blocks.get(pageId).content || [];
+    const topSet = new Set(top);
+    if (picks.pageId !== pageId) {
+      picks.pageId = pageId;
+      forgetPicks(false);
+    }
+
+    // What's selected among the drawn blocks, by the top-level block it's in.
+    const now = new Map();
+    const els = new Map(); // id -> drawn element
+    const loose = []; // selected blocks Notion's copy doesn't have yet
+    for (const el of pickedEls) {
+      let outer = null;
+      for (let a = el; a && root.contains(a); a = a.parentElement?.closest('[data-block-id]')) {
+        if (topSet.has(a.dataset.blockId)) outer = a;
+      }
+      if (!outer) {
+        loose.push(el);
+        continue;
+      }
+      const id = outer.dataset.blockId;
+      els.set(id, outer);
+      if (el.dataset.blockId === id) now.set(id, true);
+      else if (now.get(id) !== true) {
+        now.set(id, [...(now.get(id) || []), el.dataset.blockId]);
+        els.set(el.dataset.blockId, el);
+      }
+    }
+
+    const drawn = top.filter((id) => shown.has(id));
+    if (pickedEls.length) {
+      if (picks.selectAll && drawn.length && drawn.every((id) => now.get(id))) {
+        for (const id of top) picks.known.set(id, true);
+      }
+      picks.selectAll = false;
+    }
+    for (const id of drawn) picks.known.set(id, now.get(id) ?? false);
+    if (!pickedEls.length) return null;
+
+    // The run around the drawn selected blocks: through blocks never drawn, up to the last
+    // selected block before one seen unselected. Selected blocks seen earlier but cut off
+    // from the run were deselected since.
+    const state = (id) => picks.known.get(id); // undefined: never drawn while selecting
+    const i0 = top.findIndex((id) => shown.has(id) && state(id));
+    let lo = i0;
+    let hi = i0;
+    if (i0 >= 0) {
+      for (let i = i0 - 1; i >= 0 && state(top[i]) !== false; i--) if (state(top[i])) lo = i;
+      for (let i = i0 + 1; i < top.length && state(top[i]) !== false; i++) if (state(top[i])) hi = i;
+    }
+    const ids = top.filter((id, i) => (i0 >= 0 && i >= lo && i <= hi) || (shown.has(id) && state(id)));
+
+    const out = [];
+    for (const id of ids) {
+      const v = state(id);
+      for (const part of Array.isArray(v) ? v : [id]) out.push(...gather([part], true, t, shown, els.get(part) || null));
+    }
+    for (const el of loose) out.push(...gather([el.dataset.blockId], true, t, shown, el));
+    return ids.length || loose.length ? out : null;
   }
 
   let lastTotalKey = null;
@@ -571,14 +674,15 @@
     }
 
     let sel = picked ? stats(picked, pickedHeadings) : null;
-    if (pickedBlocks) {
-      // Selected blocks include what's inside them, closed toggles too, when the page is loaded.
-      sel =
-        page && root === hint
-          ? sumStats(pickedBlocks.flatMap((b) => gather([b.dataset.blockId], true, page.t, page.shown, b)))
-          : stats(pickedBlocks.map((b) => b.innerText).join('\n'), pickedBlocks.flatMap((b) => headingTexts(b)));
-      if (!sel.words && !sel.chars) sel = null;
+    if (!picked && page) {
+      // Selected blocks include what's inside them (closed toggles too) and the blocks
+      // Notion hasn't drawn.
+      const entries = blockSelection(root, page, pickedBlocks && root === hint ? pickedBlocks : []);
+      if (entries) sel = sumStats(entries);
+    } else if (pickedBlocks) {
+      sel = stats(pickedBlocks.map((b) => b.innerText).join('\n'), pickedBlocks.flatMap((b) => headingTexts(b)));
     }
+    if (sel && !picked && !sel.words && !sel.chars) sel = null;
 
     const rows = ROWS.map(([label, f]) => ({ label, value: sel ? `${f(sel)} of ${f(total)}` : f(total) }));
     const main = sel
@@ -817,6 +921,8 @@
   });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   document.addEventListener('scroll', () => (lastScroll = Date.now()), { capture: true, passive: true });
+  window.addEventListener('pointerdown', selectionEvent, true);
+  window.addEventListener('keydown', selectionEvent, true);
   document.addEventListener('pointerdown', noteInteraction, true);
   document.addEventListener('focusin', noteInteraction, true);
   document.addEventListener('selectionchange', schedule);
