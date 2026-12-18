@@ -30,6 +30,10 @@ The page title, database properties, comments, inline databases, equations (bloc
 
 ## Install
 
+Get it from the [Chrome Web Store](https://chromewebstore.google.com/detail/word-counter-for-notion/diknjakcinncalhokckponofbmeibpjg), then open a Notion page in the browser.
+
+To run it from the code instead:
+
 1. Download or clone this repo.
 2. Go to `chrome://extensions` and turn on **Developer mode**.
 3. Click **Load unpacked** and choose the repo folder.
